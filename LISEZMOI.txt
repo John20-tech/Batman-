@@ -1,0 +1,29 @@
+☆JOHN☆GAME☆VIP☆2 — MISE EN LIGNE
+
+1. Nouveau dépôt GitHub : envoyer server.js, index.html, package.json (les 3 à la racine).
+2. Render > New > Web Service.  Build : npm install   Start : npm start
+3. Variables d'environnement :
+   ADMIN_CODE     obligatoire, 8 caractères minimum (pas 565656)
+   DATABASE_URL   base PostgreSQL NEUVE. INDISPENSABLE : sans elle, historique,
+                  gains et fichiers sont effacés à chaque redémarrage.
+                  (Vérifie la durée de vie d'une base gratuite chez l'hébergeur.)
+4. Admin > Réglages : nom du site, numéro WhatsApp, prix, limite, chance des 5 tours.
+5. Admin > Fichiers : charger les fichiers 1, 2, 3 jours (Dark Tunnel et NPV Tunnel).
+6. Faire un essai complet : créer un code, jouer, réclamer, télécharger.
+
+--- ENVOI WHATSAPP 100 % AUTOMATIQUE (facultatif, à faire plus tard) ---
+Sans cela : le joueur envoie sa demande en un clic, et il télécharge son fichier
+sur le site ; toi tu envoies ton message en un clic depuis « À payer ».
+
+Avec l'API WhatsApp Cloud de Meta, le site répond tout seul (message + fichier).
+Il faut : un compte développeur Meta, une application WhatsApp Business, et un
+numéro DÉDIÉ à ce service. Puis ajouter sur Render :
+   WA_TOKEN        jeton d'accès permanent
+   WA_PHONE_ID     identifiant du numéro (Phone number ID)
+   WA_VERIFY       un mot de ton choix
+   WA_APP_SECRET   secret de l'application
+Webhook chez Meta : https://TON-SITE.onrender.com/webhook  (mot : WA_VERIFY),
+s'abonner au champ « messages ».
+Puis dans Réglages, mettre CE numéro dédié comme numéro WhatsApp.
+Cette partie n'a pas été testée avec Meta (seulement simulée). Meta peut
+facturer les messages et a des règles sur les activités autorisées.
