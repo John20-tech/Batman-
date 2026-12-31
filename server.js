@@ -32,7 +32,7 @@ const slotOf = r => { const l = SLOTS.map((s, i) => (s === r ? i : -1)).filter(i
 
 /* ---------- données ---------- */
 const UNITS = { s: 1e3, min: 6e4, h: 36e5, j: 864e5, sem: 7 * 864e5, mois: 30 * 864e5, an: 365 * 864e5 };
-let S = { cfg: { site: process.env.SITE_NAME || 'JOHN GAME VIP 2', price: 1500, wa: String(process.env.WHATSAPP || '22656507173').replace(/\D/g, ''), bonus: 3, coolH: 16, discH: 24 },
+let S = { cfg: { site: process.env.SITE_NAME || 'JOHN GAME VIP 2', price: 1500, wa: String(process.env.WHATSAPP || '22656507173').replace(/\D/g, ''), bonus: 3, coolH: 16, limit: { on: false, n: 1, val: 1, unit: 'j' } },
   codes: {}, plays: [], claims: [], players: {}, files: [], feedback: [], keys: {}, adminHash: '', seq: 0 };
 let db;
 async function openStore() {
@@ -107,24 +107,13 @@ const money = n => Math.round(n).toLocaleString('fr-FR').replace(/\u202f/g, ' ')
 const when = t => new Date(t).toLocaleString('fr-FR', { timeZone: 'UTC', dateStyle: 'short', timeStyle: 'medium' });
 const stars = () => '☆' + S.cfg.site.trim().split(/\s+/).join('☆') + (/\s/.test(S.cfg.site) ? '' : '☆');
 const left = c => c.spins - c.used + c.auto;
-const unfinished = tel => Object.values(S.codes).some(c => c.tel === tel && !c.off && left(c) > 0);
-const isRated = (tel, dev) => !!(S.players[tel] && S.players[tel].rated) || S.feedback.some(f => f.tel === tel && f.t > (S.cfg.askSince || 0)) || (!!dev && (S.ratedDevs || []).includes(dev));
-// Avis obligatoire : dès que la personne a fini ses tours, rien n'est réclamable avant d'avoir noté et commenté.
-const mustRate = (tel, dev) => !isRated(tel, dev) && !unfinished(tel) && S.plays.some(p => p.tel === tel);
-const needRate = (tel, dev) => { if (mustRate(tel, clean(dev, 64))) throw new Refus('⭐ Donne d’abord ton avis pour continuer.', 403, { needAvis: true }); };
+const unfinished = tel => Object.values(S.codes).some(c => c.tel === tel && left(c) > 0);
 const openWins = tel => S.plays.filter(p => p.tel === tel && isPrize(p.res) && !p.claim && !p.dropped);
 const isBlocked = (tel, dev) => !!(S.players[tel] && S.players[tel].blocked) || (!!dev && Object.values(S.players).some(p => p.blocked && (p.devs || []).includes(dev)));
-// La limite est cochée à la génération du code. Une fois un code limité utilisé, la personne reste limitée
-// pendant la durée choisie, même avec un autre code non limité.
-const periodOf = L => L.val * UNITS[L.unit];
-function activeLimit(tel, dev) {
-  return Object.entries(S.players).filter(([t, p]) => t === tel || (dev && (p.devs || []).includes(dev)))
-    .map(([, p]) => (p.limit && p.limitAt > (p.lift || 0) && Date.now() - p.limitAt < periodOf(p.limit) ? p.limit : null)).find(Boolean) || null;
-}
-function waitFor(tel, dev, L) {
-  L = L || activeLimit(tel, dev);
-  if (!L) return 0;
-  const per = periodOf(L), since = Math.max(Date.now() - per, (S.players[tel] && S.players[tel].lift) || 0);
+function waitFor(tel, dev) {
+  const L = S.cfg.limit;
+  if (!L.on) return 0;
+  const per = L.val * UNITS[L.unit], since = Math.max(Date.now() - per, player(tel).lift);
   const l = Object.values(S.codes).filter(c => (c.tel === tel || (dev && c.dev === dev)) && c.usedAt > since).map(c => c.usedAt).sort((a, b) => a - b);
   return l.length >= L.n ? Math.max(1, l[l.length - L.n] + per - Date.now()) : 0;
 }
@@ -137,65 +126,48 @@ function human(ms) {
 }
 const detail = res => (/^D/.test(res) && S.cfg.price > 0 ? LABEL[res] + '\n💰 *À payer :* ' + money(S.cfg.price * (1 - res.slice(1) / 100)) + ' au lieu de ' + money(S.cfg.price) : LABEL[res]);
 
-/* ---------- attente après une réclamation ----------
-   fichier : coolH heures par jour de fichier (16 h x 3 j = 48 h) ; réduction : discH heures (sa durée de validité) */
-const delayMs = res => (DAYS[res] ? DAYS[res] * S.cfg.coolH : S.cfg.discH) * 36e5;
-const endOf = c => c.t + delayMs(c.res);
-const lastClaim = tel => S.claims.filter(c => c.tel === tel).pop() || null;
-const lastView = tel => { const c = lastClaim(tel); return c ? { label: LABEL[c.res], at: c.t, disc: !DAYS[c.res], validUntil: DAYS[c.res] ? 0 : endOf(c), wa: claimHelp(c) } : null; };
+/* ---------- attente après un fichier réclamé : coolH heures par jour de fichier (16 h x 3 j = 48 h) ---------- */
 function cooldown(tel) {
-  const lift = (S.players[tel] && S.players[tel].liftGain) || 0;
+  const lift = (S.players[tel] && S.players[tel].lift) || 0;
   let best = null;
-  for (const c of S.claims) if (c.tel === tel && c.t > lift) {
-    const until = endOf(c);
+  for (const c of S.claims) if (c.tel === tel && DAYS[c.res] && c.t > lift) {
+    const until = c.t + DAYS[c.res] * S.cfg.coolH * 36e5;
     if (until > Date.now() && (!best || until > best.until)) best = { c, until };
   }
   return best;
 }
 // Fichier gagné pendant le délai d'attente d'une réclamation précédente (ne compte pas si la limite a été levée).
 function blocker(p) {
-  const lift = (S.players[p.tel] && S.players[p.tel].liftGain) || 0;
-  return S.claims.find(c => c.tel === p.tel && c.t > lift && p.t >= c.t && p.t < endOf(c)) || null;
+  if (!DAYS[p.res]) return null;
+  const lift = (S.players[p.tel] && S.players[p.tel].lift) || 0;
+  return S.claims.find(c => c.tel === p.tel && DAYS[c.res] && c.t > lift && p.t >= c.t && p.t < c.t + DAYS[c.res] * S.cfg.coolH * 36e5) || null;
 }
 const cancel = (w, c) => { w.dropped = true; w.cool = c.id; };
 // Le joueur peut gagner normalement ; le gain est annulé quand il essaie de le réclamer, ou à la fin du délai.
 function sweep(tel) {
   for (const w of openWins(tel)) {
     const c = blocker(w);
-    if (c && Date.now() >= endOf(c)) cancel(w, c);
+    if (c && Date.now() >= c.t + DAYS[c.res] * S.cfg.coolH * 36e5) cancel(w, c);
   }
 }
 const adminLink = text => 'https://wa.me/' + S.cfg.wa + '?text=' + encodeURIComponent(text);
-// Message d'aide envoyé à l'administrateur : toujours avec le motif expliqué clairement.
-const helpLink = (titre, nom, tel, motif, details, demande) => adminLink([LINE, '👑 *' + stars() + '* 👑', LINE, '🆘 *' + titre + '* 🆘', '',
-  '👤 *Nom :* ' + (nom || 'non renseigné'), '📱 *Numéro :* +' + tel, '', '📌 *MOTIF :*', motif, ...(details.length ? ['', '📋 *DÉTAILS :*', ...details] : []), '',
-  '🙏 *Ma demande :* ' + demande, '🕒 *Envoyé le :* ' + when(Date.now()) + ' (GMT)', LINE].join('\n'));
-const blockedHelp = (tel, nom) => ({ help: { wa: helpLink('ACCÈS BLOQUÉ', nom || (S.players[tel] || {}).nom, tel,
-  'Mon accès au jeu est bloqué (ce numéro ou ce téléphone). Je ne peux plus jouer ni réclamer.', [], 'pouvez-vous m’expliquer la raison et me débloquer ?') } });
-const UNIT_NAMES = { s: 'seconde(s)', min: 'minute(s)', h: 'heure(s)', j: 'jour(s)', sem: 'semaine(s)', mois: 'mois', an: 'année(s)' };
-function claimHelp(c) {
-  const k = cooldown(c.tel), file = !!DAYS[c.res];
-  const lost = S.plays.filter(p => p.tel === c.tel && p.cool === c.id);
-  const motif = !k ? 'J’ai déjà réclamé mon gain et je voudrais des explications.'
-    : 'J’ai déjà réclamé « ' + LABEL[k.c.res] + ' ». ' + (DAYS[k.c.res] ? 'Le délai d’attente après ce fichier (' + S.cfg.coolH + ' h par jour de fichier)' : 'La durée de validité de cette réduction (' + S.cfg.discH + ' h)') + ' n’est pas terminée : je ne peux pas encore réclamer un autre gain.';
-  return helpLink(k ? 'GAIN NON RÉCLAMABLE' : 'QUESTION SUR MON GAIN', c.nom, c.tel, motif, ['✅ *Gain réclamé :* ' + LABEL[c.res], '🎟️ *Code :* ' + c.code, '📥 *Réclamé le :* ' + when(c.t) + ' (GMT)',
-    ...(file ? [] : ['🏷️ *Réduction valable jusqu’au :* ' + when(endOf(c)) + ' (GMT)']),
-    ...(k ? ['⏳ *Réclamation possible à partir du :* ' + when(k.until) + ' (GMT)', '⌛ *Temps restant :* ' + human(k.until - Date.now())] : []),
-    ...(k && lost.length ? ['🚫 *Gains annulés pendant l’attente :*', ...lost.slice(-5).map(p => '• ' + LABEL[p.res] + ' — ' + when(p.t))] : [])],
-    'pouvez-vous m’aider ou lever l’attente ?');
-}
 function coolView(tel) {
   const k = cooldown(tel);
   if (!k) return null;
-  return { label: LABEL[k.c.res], at: k.c.t, disc: !DAYS[k.c.res], until: k.until, ms: k.until - Date.now(), wa: claimHelp(k.c) };
+  const lost = S.plays.filter(p => p.tel === tel && p.cool);
+  const text = [LINE, '👑 *' + stars() + '* 👑', LINE, '🆘 *DEMANDE D’EXPLICATION* 🆘', '', 'Bonjour, je ne peux pas réclamer mon gain. Pouvez-vous m’aider ?', '',
+    '👤 *Nom :* ' + k.c.nom, '📱 *Numéro :* +' + tel, '✅ *Dernier gain réclamé :* ' + LABEL[k.c.res], '🎟️ *Code :* ' + k.c.code, '🕒 *Réclamé le :* ' + when(k.c.t) + ' (GMT)',
+    '⏳ *Attente jusqu’au :* ' + when(k.until) + ' (GMT)', '⌛ *Temps restant :* ' + human(k.until - Date.now()),
+    ...(lost.length ? ['', '🚫 *Gains annulés pendant l’attente :*', ...lost.slice(-5).map(p => '• ' + LABEL[p.res] + ' — ' + when(p.t))] : []), LINE].join('\n');
+  return { label: LABEL[k.c.res], since: human(Date.now() - k.c.t), until: k.until, ms: k.until - Date.now(), wa: adminLink(text) };
 }
 
 /* ---------- messages WhatsApp ---------- */
 const LINE = '━━━━━━━━━━━━━━━━';
 const APPS = { dark: 'Dark Tunnel', npv: 'NPV Tunnel' };
 const msgClaim = c => [LINE, '👑 *' + stars() + '* 👑', LINE, '🎉 *DEMANDE DE RÉCOMPENSE* 🎉', '', '👤 *Nom :* ' + c.nom, '📱 *Numéro :* +' + c.tel, '🎟️ *Code :* ' + c.code,
-  '🏆 *Gain :* ' + detail(c.res), c.app ? '📂 *Application :* ' + APPS[c.app] : null, /^D/.test(c.res) ? '⏳ *Valable jusqu’au :* ' + when(endOf(c)) + ' (GMT)' : null, '🕒 *Gagné le :* ' + when(c.won) + ' (GMT)', '🔖 *REF:' + c.ref + '*', LINE].filter(x => x !== null).join('\n');
-const msgWin = c => [LINE, '👑 *' + stars() + '* 👑', LINE, '🙏 Merci d’avoir joué à *' + S.cfg.site + '*, ' + c.nom + ' !', '', '🎊 *FÉLICITATIONS, VOUS AVEZ GAGNÉ* 🎊', '🏆 ' + detail(c.res), ...(c.ref && /^D/.test(c.res) ? ['⏳ *Valable jusqu’au :* ' + when(endOf(c)) + ' (GMT)'] : []), '',
+  '🏆 *Gain :* ' + detail(c.res), c.app ? '📂 *Application :* ' + APPS[c.app] : null, '🕒 *Gagné le :* ' + when(c.won) + ' (GMT)', '🔖 *REF:' + c.ref + '*', LINE].filter(x => x !== null).join('\n');
+const msgWin = c => [LINE, '👑 *' + stars() + '* 👑', LINE, '🙏 Merci d’avoir joué à *' + S.cfg.site + '*, ' + c.nom + ' !', '', '🎊 *FÉLICITATIONS, VOUS AVEZ GAGNÉ* 🎊', '🏆 ' + detail(c.res), '',
   '🎟️ *Code :* ' + c.code, '📱 *Numéro :* +' + c.tel, '👤 *Nom :* ' + c.nom, '🕒 *Date :* ' + when(c.won) + ' (GMT)', LINE, '✨ Nous sommes impatients de vous revoir très bientôt ! ✨', '*' + stars() + '*'].join('\n');
 const msgChoose = (nom, wins) => [LINE, '👑 *' + stars() + '* 👑', LINE, 'Bonjour ' + nom + ' 👋', 'Vous avez plusieurs gains. *Choisissez-en UN SEUL* pour que nous puissions traiter votre récompense :', '',
   ...wins.map((w, i) => '*' + (i + 1) + '.* ' + LABEL[w.res] + ' — ' + when(w.t)), '', 'Répondez avec le numéro de votre choix ✅', LINE].join('\n');
@@ -233,7 +205,7 @@ async function deliver(c, from, base) {
 /* ---------- serveur ---------- */
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '12mb', verify: (req, res, buf) => { req.raw = buf; } }));
+app.use(express.json({ limit: '4mb', verify: (req, res, buf) => { req.raw = buf; } }));
 const INDEX = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
 app.get(['/', '/index.html'], (req, res) => res.type('html').send(INDEX));
 class Refus extends Error { constructor(m, s, x) { super(m); this.status = s || 400; this.extra = x; } }
@@ -256,35 +228,26 @@ route('/api/login', async (b, req) => {
   throttle(req, 30);
   const code = normCode(b.code), nom = clean(b.nom, 40), tel = normPhone(b.tel), dev = clean(b.dev, 64);
   if (!code || !nom || !tel) throw new Refus('Remplis le code, ton nom et ton numéro.');
-  if (isBlocked(tel, dev)) throw new Refus('⛔ Ton accès est bloqué. Contacte l’administrateur.', 403, blockedHelp(tel, nom));
+  if (isBlocked(tel, dev)) throw new Refus('⛔ Ton accès est bloqué. Contacte l’administrateur.', 403);
   const c = S.codes[code];
   if (!c) throw new Refus('❌ Code invalide.');
-  if (c.off) throw new Refus('⏸️ Ce code est désactivé. Contacte l’administrateur.', 403);
-  if (c.tel && (c.tel !== tel || left(c) <= 0)) throw new Refus('❌ Ce code a déjà été utilisé.');
+  if (c.tel && c.tel !== tel) throw new Refus('❌ Ce code est déjà utilisé par une autre personne.');
   if (!c.tel) {
-    const L = c.limit || activeLimit(tel, dev), w = L ? waitFor(tel, dev, L) : 0;
-    if (w) {
-      const used = Object.values(S.codes).filter(x => x.tel === tel || (dev && x.dev === dev)).map(x => x.usedAt).sort((x, y) => y - x);
-      throw new Refus('🚫 Vous avez atteint votre limite d’utilisation. Veuillez contacter l’administrateur pour la renouveler.', 403, { wait: human(w), help: { wa: helpLink('RENOUVELLEMENT DE LIMITE', nom, tel,
-        'J’ai atteint la limite de ' + L.n + ' code(s) par période de ' + L.val + ' ' + UNIT_NAMES[L.unit] + '. Mon nouveau code est refusé.',
-        ['🎟️ *Code refusé :* ' + code, ...(used.length ? ['🕒 *Dernier code utilisé le :* ' + when(used[0]) + ' (GMT)'] : []), '⌛ *Temps restant :* ' + human(w), '⏳ *Nouveau code possible à partir du :* ' + when(Date.now() + w) + ' (GMT)'],
-        'pouvez-vous renouveler (lever) ma limite ?') } });
-    }
+    const w = waitFor(tel, dev);
+    if (w) throw new Refus('🚫 Vous avez atteint votre limite d’utilisation. Veuillez contacter l’administrateur pour la renouveler.', 403, { limit: true, wait: human(w),
+      wa: adminLink([LINE, '👑 *' + stars() + '* 👑', LINE, '🔄 *DEMANDE DE RENOUVELLEMENT* 🔄', '', '👤 *Nom :* ' + nom, '📱 *Numéro :* +' + tel, '🎟️ *Code :* ' + code, '⏳ *Temps restant :* ' + human(w), LINE].join('\n')) });
     Object.assign(c, { tel, dev, nom, usedAt: Date.now() });
   }
   const p = player(tel); p.nom = nom;
-  if (c.limit && !c.limitDone) { p.limit = c.limit; p.limitAt = c.usedAt; c.limitDone = true; }
   p.devs = [...new Set([...(p.devs || []), dev].filter(Boolean))].slice(-10);
   await save();
-  const rated = isRated(tel, dev);
-  return { token: playerToken(tel), nom, tel, code, left: left(c), auto: c.auto, rated };
+  return { token: playerToken(tel), nom, tel, code, left: left(c), auto: c.auto };
 });
 
 route('/api/spin', async b => {
   const tel = telOf(b.token), code = normCode(b.code), c = S.codes[code];
   if (!tel || !c || c.tel !== tel) throw new Refus('Reconnecte-toi avec ton code.', 401);
-  if (isBlocked(tel, c.dev)) throw new Refus('⛔ Ton accès est bloqué.', 403, blockedHelp(tel));
-  if (c.off) throw new Refus('⏸️ Ce code est désactivé. Contacte l’administrateur.', 403);
+  if (isBlocked(tel, c.dev)) throw new Refus('⛔ Ton accès est bloqué.', 403);
   if (left(c) <= 0) throw new Refus('Tu as utilisé tous tes tours.');
   let res, type = 'normal';
   if (c.auto > 0) {
@@ -314,49 +277,50 @@ route('/api/history', async (b, req) => {
   await save();
   const list = S.plays.filter(p => p.tel === tel);
   return {
-    total: list.length, mine, open: openWins(tel).length, cool: coolView(tel), last: lastView(tel), claimed: S.claims.some(c => c.tel === tel),
+    total: list.length, mine, open: openWins(tel).length, claimed: S.claims.some(c => c.tel === tel),
     plays: list.slice().reverse().map(p => ({ t: p.t, label: LABEL[p.res], type: p.type, prize: isPrize(p.res), code: '••••' + p.code.slice(-2),
-      claimedAt: p.claim ? (S.claims.find(c => c.id === p.claim) || {}).t || 0 : 0, state: !isPrize(p.res) ? '' : p.claim ? '✅ gain choisi' : p.dropped ? '🔒 non réclamable' : '🎁 à réclamer' })),
+      chosen: !!p.claim, state: !isPrize(p.res) ? '' : p.claim ? '✅ gain choisi' : p.dropped ? '🔒 non réclamable' : '🎁 à réclamer' })),
   };
 });
 
 const claimView = c => {
   const f = fileFor(c);
-  return { id: c.id, label: LABEL[c.res], status: c.status, at: c.t, validUntil: DAYS[c.res] ? 0 : endOf(c), file: f ? { name: sentName(f.name, DAYS[c.res]), url: '/api/file/' + c.id + '?k=' + c.secret } : null,
-    isFile: !!DAYS[c.res], waSent: !!c.waSent };
+  return { id: c.id, label: LABEL[c.res], status: c.status, file: f ? { name: sentName(f.name, DAYS[c.res]), url: '/api/file/' + c.id + '?k=' + c.secret } : null,
+    isFile: !!DAYS[c.res], wa: 'https://wa.me/' + S.cfg.wa + '?text=' + encodeURIComponent(msgClaim(c)) };
 };
-// Mes gains : le téléphone est reconnu (session du dernier code, sinon identifiant du téléphone). Aucun numéro demandé.
-function telOfDevice(dev) {
-  if (!dev) return '';
-  const c = Object.values(S.codes).filter(c => c.dev === dev && c.tel).sort((a, b) => b.usedAt - a.usedAt)[0];
-  if (c) return c.tel;
-  return Object.keys(S.players).find(t => (S.players[t].devs || []).includes(dev)) || '';
-}
-function authTel(b) {
-  const tel = telOf(b.token) || telOfDevice(clean(b.dev, 64));
-  if (!tel) throw new Refus('Aucun gain sur ce téléphone. Joue d’abord avec un code.', 404);
-  if (isBlocked(tel)) throw new Refus('⛔ Ton accès est bloqué.', 403, blockedHelp(tel));
+// Pour réclamer : session ouverte avec un code, ou un des codes déjà utilisés avec ce numéro.
+function authTel(b, req) {
+  let tel = telOf(b.token);
+  if (b.tel) {
+    const t = normPhone(b.tel);
+    if (tel !== t) {
+      throttle(req, 20);
+      const c = S.codes[normCode(b.code)];
+      if (!c || c.tel !== t) throw new Refus('🔐 Entre un code que tu as déjà utilisé avec ce numéro.', 401, { needCode: true });
+      tel = t;
+    }
+  }
+  if (!tel) throw new Refus('🔐 Entre ton numéro et un de tes codes.', 401, { needCode: true });
+  if (isBlocked(tel)) throw new Refus('⛔ Ton accès est bloqué.', 403);
   return tel;
 }
 route('/api/rewards', async (b, req) => {
-  const tel = authTel(b);
-  needRate(tel, b.dev);
+  const tel = authTel(b, req);
   sweep(tel);
   const claims = S.claims.filter(c => c.tel === tel).slice(-20).reverse().map(claimView);
   await save();
-  return { token: playerToken(tel), app: player(tel).app, cool: coolView(tel), last: lastView(tel), unfinished: unfinished(tel), wins: openWins(tel).map(w => ({ id: w.id, label: LABEL[w.res], t: w.t, isFile: !!DAYS[w.res] })), claims };
+  return { token: playerToken(tel), app: player(tel).app, cool: coolView(tel), unfinished: unfinished(tel), wins: openWins(tel).map(w => ({ id: w.id, label: LABEL[w.res], t: w.t, isFile: !!DAYS[w.res] })), claims };
 });
 route('/api/claim', async (b, req) => {
-  const tel = authTel(b);
-  needRate(tel, b.dev);
+  const tel = authTel(b, req);
   if (unfinished(tel)) throw new Refus('🎡 Veuillez terminer tous vos tours avant de réclamer vos gains ! ✨');
   sweep(tel);
   const wins = openWins(tel), w = wins.find(x => x.id === Number(b.playId));
   if (!w) throw new Refus(S.claims.some(x => x.tel === tel) ? '✅ Vous avez déjà réclamé votre gain.' : 'Ce gain n’est plus disponible.');
-  if (cooldown(tel)) { // il a déjà réclamé : les gains qu'il voulait prendre sont annulés
-    wins.forEach(x => cancel(x, blocker(x) || cooldown(tel).c));
+  if (DAYS[w.res] && cooldown(tel)) { // il a déjà réclamé : tous les fichiers qu'il voulait prendre sont annulés
+    wins.filter(x => DAYS[x.res]).forEach(x => cancel(x, blocker(x) || cooldown(tel).c));
     await save();
-    throw new Refus('✅ Vous avez déjà réclamé votre gain.', 403, { cool: coolView(tel), last: lastView(tel) });
+    throw new Refus('⏳ Vous avez déjà réclamé un fichier.', 403, { cool: coolView(tel) });
   }
   const p = player(tel);
   if (DAYS[w.res] && !p.app) {
@@ -371,23 +335,6 @@ route('/api/claim', async (b, req) => {
   const v = claimView(c);
   await save();
   return v;
-});
-route('/api/wa', async b => {
-  const tel = telOf(b.token), c = S.claims.find(c => c.id === Number(b.claim) && c.tel === tel);
-  if (!c) throw new Refus('Reconnecte-toi avec ton code.', 401);
-  if (isBlocked(tel)) throw new Refus('⛔ Ton accès est bloqué.', 403, blockedHelp(tel));
-  needRate(tel, b.dev);
-  if (c.waSent) {
-    const k = cooldown(tel);
-    return { already: true, label: LABEL[c.res], at: c.waSent, ms: k ? k.until - Date.now() : 0,
-      help: helpLink('DEMANDE DÉJÀ ENVOYÉE', c.nom, tel, 'J’ai déjà envoyé ma demande de réclamation sur WhatsApp. Le site ne me permet plus de l’envoyer une deuxième fois'
-        + (k ? ' et je ne peux pas réclamer un autre gain avant la fin du délai.' : '.'),
-        ['✅ *Gain réclamé :* ' + LABEL[c.res], '🎟️ *Code :* ' + c.code, '📥 *Réclamé le :* ' + when(c.t) + ' (GMT)', '📤 *Demande envoyée le :* ' + when(c.waSent) + ' (GMT)',
-          ...(k ? ['⏳ *Réclamation possible à partir du :* ' + when(k.until) + ' (GMT)', '⌛ *Temps restant :* ' + human(k.until - Date.now())] : [])], 'pouvez-vous vérifier ma situation ?') };
-  }
-  c.waSent = Date.now();
-  await save();
-  return { url: 'https://wa.me/' + S.cfg.wa + '?text=' + encodeURIComponent(msgClaim(c)) };
 });
 app.get('/api/file/:id', async (req, res) => {
   try {
@@ -404,11 +351,7 @@ route('/api/feedback', async (b, req) => {
   throttle(req, 10);
   const tel = telOf(b.token), text = clean(b.text, 500), note = Math.min(5, Math.max(0, parseInt(b.note, 10) || 0));
   if (!tel) throw new Refus('Reconnecte-toi avec ton code.', 401);
-  if (!note || text.length < 3) throw new Refus('Choisis des étoiles ET écris un commentaire.');
-  if (isRated(tel, clean(b.dev, 64))) return { ok: true };
-  player(tel).rated = true;
-  const dev = clean(b.dev, 64);
-  if (dev) S.ratedDevs = [...new Set([...(S.ratedDevs || []), dev])];
+  if (!text && !note) throw new Refus('Écris ton avis ou choisis des étoiles.');
   S.feedback.push({ nom: player(tel).nom, tel, text, note, t: Date.now() });
   S.feedback = S.feedback.slice(-500);
   await save();
@@ -416,7 +359,7 @@ route('/api/feedback', async (b, req) => {
 });
 app.get('/api/leaderboard', (req, res) => {
   const m = {};
-  for (const p of S.plays) if (isPrize(p.res) && p.t > (S.cfg.rankSince || 0)) { m[p.tel] = m[p.tel] || { nom: p.nom, n: 0 }; m[p.tel].n++; }
+  for (const p of S.plays) if (isPrize(p.res)) { m[p.tel] = m[p.tel] || { nom: p.nom, n: 0 }; m[p.tel].n++; }
   res.json(Object.values(m).sort((a, b) => b.n - a.n).slice(0, 10));
 });
 
@@ -457,13 +400,13 @@ route('/api/admin/login', async (b, req) => {
 });
 function playerAdmin(tel) {
   const p = S.players[tel] || {};
-  const w = S.players[tel] ? waitFor(tel, '') : 0;
+  const w = S.cfg.limit.on && S.players[tel] ? waitFor(tel) : 0;
   return { tel, nom: p.nom || '', app: p.app || '', blocked: !!p.blocked, wait: w ? human(w) : '', cool: cooldown(tel) ? human(cooldown(tel).until - Date.now()) : '' };
 }
 admin('/api/admin/data', async () => {
   const due = S.claims.filter(c => c.status === 'due').map(c => {
     const f = fileFor(c);
-    return { id: c.id, nom: c.nom, tel: c.tel, code: c.code, label: detail(c.res).replace(/\*/g, '') + (DAYS[c.res] ? '' : (Date.now() > endOf(c) ? ' — EXPIRÉE' : ' — valable jusqu’au ' + when(endOf(c)))), t: c.t, app: APPS[c.app] || '', isFile: !!DAYS[c.res], file: f ? '/api/file/' + c.id + '?k=' + c.secret : '',
+    return { id: c.id, nom: c.nom, tel: c.tel, code: c.code, label: detail(c.res).replace(/\*/g, ''), t: c.t, app: APPS[c.app] || '', isFile: !!DAYS[c.res], file: f ? '/api/file/' + c.id + '?k=' + c.secret : '',
       wa: 'https://wa.me/' + c.tel + '?text=' + encodeURIComponent(msgWin(c)) };
   });
   const groups = {};
@@ -479,13 +422,13 @@ admin('/api/admin/data', async () => {
     players: Object.keys(S.players).map(playerAdmin),
     files: S.files.map(f => ({ id: f.id, app: f.app, days: remaining(f), name: sentName(f.name, remaining(f)) })),
     stats: { codes: Object.keys(S.codes).length, unused: Object.values(S.codes).filter(c => !c.tel).length, plays: S.plays.length, players: Object.keys(S.players).length },
-    unused: Object.entries(S.codes).filter(([, c]) => !c.tel).slice(-100).reverse().map(([k, c]) => ({ code: k, spins: c.spins, plan: c.plan ? c.plan.join(', ') : '', limit: c.limit ? c.limit.n + ' / ' + c.limit.val + ' ' + UNIT_NAMES[c.limit.unit] : '', off: !!c.off })),
+    unused: Object.entries(S.codes).filter(([, c]) => !c.tel).slice(-100).reverse().map(([k, c]) => ({ code: k, spins: c.spins, plan: c.plan ? c.plan.join(', ') : '' })),
   };
 });
 admin('/api/admin/search', async b => {
   const tel = normPhone(b.tel);
   if (!tel) throw new Refus('Numéro invalide.');
-  return { player: playerAdmin(tel), plays: S.plays.filter(p => p.tel === tel).reverse().map(p => ({ t: p.t, code: p.code, nom: p.nom, label: LABEL[p.res], type: p.type, state: p.claim ? 'réclamé' : p.dropped ? 'non retenu' : '', claimedAt: p.claim ? (S.claims.find(c => c.id === p.claim) || {}).t || 0 : 0 })),
+  return { player: playerAdmin(tel), plays: S.plays.filter(p => p.tel === tel).reverse().map(p => ({ t: p.t, code: p.code, nom: p.nom, label: LABEL[p.res], type: p.type, state: p.claim ? 'réclamé' : p.dropped ? 'non retenu' : '' })),
     codes: Object.entries(S.codes).filter(([, c]) => c.tel === tel).map(([k, c]) => ({ code: k, left: left(c), t: c.usedAt })) };
 });
 admin('/api/admin/player', async b => {
@@ -493,7 +436,6 @@ admin('/api/admin/player', async b => {
   if (!tel) throw new Refus('Numéro invalide.');
   const p = player(tel);
   if (b.action === 'lift') p.lift = Date.now();
-  else if (b.action === 'liftgain') p.liftGain = Date.now();
   else if (b.action === 'block') p.blocked = true;
   else if (b.action === 'unblock') p.blocked = false;
   else if (b.action === 'resetapp') p.app = '';
@@ -516,49 +458,17 @@ admin('/api/admin/gen', async b => {
     if (b.plan.length !== spins || !b.plan.every(x => CHOICES.includes(x))) throw new Refus('Programmation invalide.');
     plan = b.plan;
   }
-  let limit = null;
-  if (b.limit) {
-    if (!UNITS[b.limit.unit]) throw new Refus('Unité invalide.');
-    limit = { n: Math.max(1, parseInt(b.limit.n, 10) || 1), val: Math.max(1, parseInt(b.limit.val, 10) || 1), unit: b.limit.unit };
-  }
   const out = [], A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   while (out.length < n) {
     const code = Array.from({ length: 6 }, () => A[crypto.randomInt(A.length)]).join('');
     if (S.codes[code]) continue;
-    S.codes[code] = { spins, used: 0, auto: 0, plan, limit, tel: '', usedAt: 0, created: Date.now() };
+    S.codes[code] = { spins, used: 0, auto: 0, plan, tel: '', usedAt: 0, created: Date.now() };
     out.push(code);
   }
   await save();
   return { codes: out };
 });
 admin('/api/admin/delcode', async b => { const c = S.codes[b.code]; if (c && !c.tel) delete S.codes[b.code]; await save(); return { ok: true }; });
-admin('/api/admin/codeoff', async b => {
-  const code = normCode(b.code), c = S.codes[code];
-  if (!c) throw new Refus('Code introuvable.');
-  c.off = !!b.off;
-  await save();
-  return { ok: true, code };
-});
-const RESETS = {
-  classement: () => { S.cfg.rankSince = Date.now(); },
-  historique: () => { S.plays = []; },
-  reclamations: () => { S.claims = []; S.plays.forEach(p => { delete p.claim; p.dropped = true; }); },
-  joueurs: () => { for (const t of Object.keys(S.players)) { const p = S.players[t]; S.players[t] = { nom: p.nom, app: '', lift: Date.now(), liftGain: Date.now(), blocked: false, rated: p.rated, devs: p.devs }; } },
-  avis: () => { for (const f of S.feedback) player(f.tel).rated = true; S.feedback = []; },
-  redemander: () => { S.cfg.askSince = Date.now(); S.ratedDevs = []; Object.values(S.players).forEach(p => (p.rated = false)); },
-  leverLimites: () => { Object.values(S.players).forEach(p => (p.lift = Date.now())); },
-  leverGains: () => { Object.values(S.players).forEach(p => (p.liftGain = Date.now())); },
-  codesOff: () => { Object.values(S.codes).forEach(c => (c.off = true)); },
-  codesOn: () => { Object.values(S.codes).forEach(c => (c.off = false)); },
-  codes: () => { S.codes = {}; },
-};
-admin('/api/admin/reset', async b => {
-  const parts = Object.keys(RESETS).filter(k => Array.isArray(b.parts) && b.parts.includes(k));
-  if (!parts.length) throw new Refus('Coche au moins une case.');
-  parts.forEach(k => RESETS[k]());
-  await save();
-  return { ok: true, parts };
-});
 admin('/api/admin/cfg', async b => {
   const C = S.cfg;
   if (b.site !== undefined) C.site = clean(b.site, 30).replace(/[^\p{L}\p{N} .\-]/gu, '') || C.site;
@@ -566,7 +476,10 @@ admin('/api/admin/cfg', async b => {
   if (b.wa !== undefined) C.wa = normPhone(b.wa) || C.wa;
   if (b.bonus !== undefined) C.bonus = Math.min(100, Math.max(0, +b.bonus || 0));
   if (b.coolH !== undefined) C.coolH = Math.max(0, +b.coolH || 0);
-  if (b.discH !== undefined) C.discH = Math.max(0, +b.discH || 0);
+  if (b.limit) {
+    if (!UNITS[b.limit.unit]) throw new Refus('Unité invalide.');
+    C.limit = { on: !!b.limit.on, n: Math.max(1, parseInt(b.limit.n, 10) || 1), val: Math.max(1, parseInt(b.limit.val, 10) || 1), unit: b.limit.unit };
+  }
   await save();
   return C;
 });
@@ -592,18 +505,6 @@ admin('/api/admin/password', async b => {
   S.adminHash = hashCode(n); S.keys = {};
   await save();
   return { auth: adminToken() };
-});
-admin('/api/admin/source', async b => {
-  if (!['server.js', 'index.html', 'package.json'].includes(b.name)) throw new Refus('Fichier inconnu.');
-  return { text: fs.readFileSync(path.join(__dirname, b.name), 'utf8') };
-});
-admin('/api/admin/restore', async b => {
-  const n = b.state, obj = x => x && typeof x === 'object' && !Array.isArray(x);
-  if (!obj(n) || !obj(n.cfg) || !obj(n.codes) || !obj(n.players) || !Array.isArray(n.plays) || !Array.isArray(n.claims)) throw new Refus('Ce fichier n’est pas une sauvegarde du site.');
-  // le code admin, l'empreinte et les fichiers Dark / NPV actuels sont conservés
-  S = Object.assign({}, S, n, { cfg: Object.assign({}, S.cfg, n.cfg), files: S.files, adminHash: S.adminHash, keys: S.keys, seq: Math.max(S.seq, n.seq || 0) });
-  await save();
-  return { ok: true };
 });
 admin('/api/admin/backup', async () => ({ state: Object.assign({}, S, { adminHash: '', keys: {} }) }));
 
